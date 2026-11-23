@@ -11,112 +11,181 @@ from aiogram.types import Message
 from dotenv import load_dotenv
 
 load_dotenv()
+log = logging.getLogger(__name__)
 
-logger = logging.getLogger(__name__)
-
-# Configuration
 NOMINATIM_URL = "https://nominatim.openstreetmap.org/search"
-HEADERS = {"User-Agent": "TelegramLocationBot/2.0 (python-bot)"}
+NOMINATIM_PARAMS = {"countrycodes": "ua", "format": "json", "limit": 5, "addressdetails": 1}
+PLACE_TYPES = {"city", "town", "village", "hamlet", "suburb", "borough",
+               "municipality", "state", "county", "district", "region"}
+LOCATION_LABELS = {"LOC", "GPE", "FAC"}
+LOCATION_PREPOSITIONS = {
+    "у", "в", "до", "з", "із", "зі", "через", "біля", "поблизу", "навколо", "під", "над", "від",
+    "во", "из", "изо", "около", "возле", "вблизи", "вокруг"
+}
 
-# Globals initialised at startup
-nlp = None
-http_client: httpx.AsyncClient | None = None
-nominatim_semaphore = asyncio.Semaphore(1)
-
+nlp_uk: spacy.Language = None
+nlp_ru: spacy.Language = None
+client: httpx.AsyncClient = None
+sem = asyncio.Semaphore(1)
+cache: dict[str, dict | None] = {}
 dp = Dispatcher()
 
 
-async def verify_location(name: str) -> tuple[str, bool]:
-    """
-    Query OpenStreetMap Nominatim API to verify if a candidate is a real
-    geographic location.  Respects Nominatim rate-limit (max 1 req/sec)
-    via a semaphore + sleep.
-    """
-    async with nominatim_semaphore:
-        params = {"q": name, "countrycodes": "ua", "format": "json", "limit": 1}
-        try:
-            response = await http_client.get(NOMINATIM_URL, params=params)
-            if response.status_code == 200 and response.json():
-                return name, True
-        except httpx.RequestError as exc:
-            logger.warning("Nominatim request error for '%s': %s", name, exc)
-        finally:
-            await asyncio.sleep(1)  # respect Nominatim rate-limit
-        return name, False
+# ── Nominatim ────────────────────────────────────────────────
 
+async def _query(text: str) -> dict | None:
+    """Rate-limited & cached Nominatim lookup. Returns first settlement hit or None."""
+    if text in cache:
+        return cache[text]
+    async with sem:
+        if text in cache:
+            return cache[text]
+        try:
+            r = await client.get(NOMINATIM_URL, params={"q": text, **NOMINATIM_PARAMS})
+            if r.status_code == 200:
+                hit = next((i for i in r.json()
+                            if i.get("addresstype") in PLACE_TYPES
+                            or i.get("type") in PLACE_TYPES), None)
+                cache[text] = hit
+                return hit
+        except httpx.RequestError as e:
+            log.warning("Nominatim error for '%s': %s", text, e)
+        finally:
+            await asyncio.sleep(1)
+    cache[text] = None
+    return None
+
+
+async def verify(original: str, lemma: str) -> tuple[str, bool]:
+    """Verify location against Nominatim trying lemma and original forms."""
+    for q in dict.fromkeys([lemma, original.title(), original, lemma.lower()]):
+        hit = await _query(q)
+        if hit:
+            return hit["display_name"].split(",")[0], True
+    return original, False
+
+
+# ── NLP ──────────────────────────────────────────────────────
+
+def _lemma(tokens) -> str:
+    return " ".join(t.lemma_.capitalize() for t in tokens)
+
+
+def select_model(text: str) -> spacy.Language:
+    """Route text to Ukrainian or Russian spaCy pipeline."""
+    chars = set(text)
+    if any(c in chars for c in "ыъэёЫЪЭЁ"): return nlp_ru
+    if any(c in chars for c in "іїєґІЇЄҐ"): return nlp_uk
+    words = set(text.lower().split())
+    ru_score = len(words & {"и", "в", "во", "из", "как", "что", "это", "был", "были", "сейчас", "или", "но", "возле"})
+    uk_score = len(words & {"та", "і", "й", "у", "до", "з", "із", "зі", "як", "що", "це", "був", "були", "зараз", "чи"})
+    return nlp_ru if ru_score > uk_score else nlp_uk
+
+
+def extract_candidates(text: str) -> dict[str, str]:
+    """Extract location candidate pairs {surface_form: lemma} from UK or RU text."""
+    candidates: dict[str, str] = {}
+    clean = text.strip()
+    words = clean.split()
+
+    # 0) Direct query: if user enters just 1-3 words (e.g. 'киев', 'кривой рог')
+    if 1 <= len(words) <= 3 and all(w.replace("-", "").isalpha() for w in words):
+        candidates[clean] = clean.title()
+
+    def add(span_or_tokens):
+        toks = [span_or_tokens] if hasattr(span_or_tokens, "lemma_") else list(span_or_tokens)
+        candidates.setdefault(" ".join(t.text for t in toks), _lemma(toks))
+
+    # Check across both models so Russian city names in Ukrainian mode (and vice versa) aren't missed
+    for nlp in (nlp_uk, nlp_ru):
+        doc = nlp(text)
+        cap_doc = nlp(text.title())
+
+        # 1) Direct NER & Title-cased NER (for lowercase place names)
+        for ent in doc.ents:
+            if ent.label_ in LOCATION_LABELS:
+                add(ent)
+        for ent in cap_doc.ents:
+            if ent.label_ in LOCATION_LABELS:
+                candidates.setdefault(text[ent.start_char:ent.end_char], _lemma(ent))
+
+        # 2) Consecutive PROPNs outside NER
+        ner_indices = {i for ent in doc.ents for i in range(ent.start, ent.end)}
+        buf = []
+        for tok in doc:
+            if tok.pos_ == "PROPN" and tok.i not in ner_indices:
+                buf.append(tok)
+            elif buf:
+                add(buf)
+                buf = []
+        if buf:
+            add(buf)
+
+        # 3) Contextual: Preposition + location / Multi-word ADJ + NOUN
+        for i, tok in enumerate(doc):
+            if tok.text.lower() in LOCATION_PREPOSITIONS and i + 1 < len(doc):
+                nxt = doc[i + 1]
+                if nxt.pos_ == "ADJ" and i + 2 < len(doc) and doc[i + 2].pos_ in ("NOUN", "PROPN"):
+                    add(doc[i + 1 : i + 3])
+                elif nxt.pos_ in ("NOUN", "PROPN") and not nxt.is_stop:
+                    add(nxt)
+            elif tok.pos_ == "ADJ" and i + 1 < len(doc) and doc[i + 1].pos_ in ("NOUN", "PROPN") and not (tok.is_stop or doc[i + 1].is_stop):
+                add(doc[i : i + 2])
+
+    return candidates
+
+
+# ── Handler ──────────────────────────────────────────────────
 
 @dp.message(F.text)
-async def handle_forwarded_message(message: Message):
-    if not message.text:
-        await message.answer("Please send a text message.")
-        return
-
+async def on_message(msg: Message):
     try:
-        logger.info("Received message ID %s: %s", message.message_id, message.text)
-
-        # Step 1: Extract locations using spaCy NER (LOC / GPE / FAC)
-        doc = nlp(message.text)
-        candidates = {
-            ent.text for ent in doc.ents if ent.label_ in ("LOC", "GPE", "FAC")
-        }
-        logger.info("Extracted NER candidates: %s", candidates)
+        candidates = extract_candidates(msg.text)
+        log.info("msg=%s candidates=%s", msg.message_id, candidates)
 
         if not candidates:
-            await message.answer("No geographic entities detected in the text.")
-            return
+            return await msg.answer("No geographic entities detected in the text.")
 
-        # Step 2: Validate candidates against Nominatim (rate-limited)
-        tasks = [verify_location(candidate) for candidate in candidates]
-        results = await asyncio.gather(*tasks)
+        results = await asyncio.gather(*(verify(o, l) for o, l in candidates.items()))
+        locations = [name for name, ok in results if ok]
 
-        # Step 3: Filter verified locations
-        verified_locations = [name for name, is_valid in results if is_valid]
+        if not locations:
+            return await msg.answer("No valid geographic locations detected in the text.")
 
-        # Step 4: Construct response with Google Maps links
-        if verified_locations:
-            reply_lines = ["Detected locations:"]
-            for loc_name in verified_locations:
-                maps_url = (
-                    f"https://www.google.com/maps/search/?api=1&query={quote(loc_name)}"
-                )
-                reply_lines.append(f"- {loc_name}\n  {maps_url}")
-
-            reply_text = "\n".join(reply_lines)
-            logger.info("Verified %d locations via Nominatim.", len(verified_locations))
-        else:
-            reply_text = "No valid geographic locations detected in the text."
-            logger.info("No locations verified by Nominatim.")
-
-        await message.answer(reply_text)
+        lines = ["Detected locations:"] + [
+            f"- {n}\n  https://www.google.com/maps/search/?api=1&query={quote(n)}"
+            for n in locations
+        ]
+        log.info("Verified %d locations.", len(locations))
+        await msg.answer("\n".join(lines))
 
     except Exception:
-        logger.exception("Error processing message %s", message.message_id)
-        await message.answer("Произошла ошибка при обработке сообщения.")
+        log.exception("Error on message %s", msg.message_id)
+        await msg.answer("Произошла ошибка при обработке сообщения.")
 
+
+# ── Entrypoint ───────────────────────────────────────────────
 
 async def main():
-    global nlp, http_client
+    global nlp_uk, nlp_ru, client
 
-    # --- configuration ---
     token = os.environ.get("TELEGRAM_TOKEN")
     if not token:
-        logger.error("TELEGRAM_TOKEN environment variable is not set.")
-        sys.exit(1)
+        sys.exit("TELEGRAM_TOKEN is not set")
 
-    # --- NLP model (lazy load) ---
-    logger.info("Loading NLP model...")
-    nlp = spacy.load("uk_core_news_lg")
-    logger.info("NLP model loaded successfully.")
+    log.info("Loading NLP models (UK & RU)…")
+    nlp_uk = spacy.load("uk_core_news_lg")
+    nlp_ru = spacy.load("ru_core_news_md")
+    log.info("Models loaded.")
 
-    # --- shared HTTP client ---
-    http_client = httpx.AsyncClient(headers=HEADERS, timeout=5.0)
-
+    client = httpx.AsyncClient(
+        headers={"User-Agent": "TelegramLocationBot/2.0 (python-bot)"},
+        timeout=5.0,
+    )
     try:
-        bot = Bot(token=token)
-        logger.info("Bot polling started.")
-        await dp.start_polling(bot)
+        await dp.start_polling(Bot(token=token))
     finally:
-        await http_client.aclose()
+        await client.aclose()
 
 
 if __name__ == "__main__":

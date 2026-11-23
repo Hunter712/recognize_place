@@ -2,3 +2,6 @@ aiogram==3.31.0
 spacy==3.8.16
 httpx==0.28.1
 python-dotenv==1.1.0
+pymorphy3==2.0.6
+pymorphy3-dicts-ru==2.4.417150.4580142
+pymorphy3-dicts-uk==2.4.1.1.1663094765
