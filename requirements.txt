@@ -1,0 +1,4 @@
+aiogram==3.31.0
+spacy==3.8.16
+httpx==0.28.1
+python-dotenv==1.1.0
