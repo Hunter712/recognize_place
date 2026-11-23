@@ -57,8 +57,14 @@ async def _query(text: str) -> dict | None:
 
 
 async def verify(original: str, lemma: str) -> tuple[str, bool]:
-    """Verify location against Nominatim trying lemma and original forms."""
-    for q in dict.fromkeys([lemma, original.title(), original, lemma.lower()]):
+    """Verify location against Nominatim trying at most 2 optimized queries."""
+    # Best query order: Titlecased lemma first, original form second (if different)
+    best_lemma = lemma.title()
+    queries = [best_lemma]
+    if original.lower() != best_lemma.lower():
+        queries.append(original)
+
+    for q in queries:
         hit = await _query(q)
         if hit:
             return hit["display_name"].split(",")[0], True
@@ -71,15 +77,22 @@ def _lemma(tokens) -> str:
     return " ".join(t.lemma_.capitalize() for t in tokens)
 
 
-def select_model(text: str) -> spacy.Language:
-    """Route text to Ukrainian or Russian spaCy pipeline."""
+def get_models(text: str) -> tuple[spacy.Language, ...]:
+    """Select 1 relevant model for long text, or both models for short queries."""
+    words = text.split()
+    if len(words) <= 3:
+        return (nlp_uk, nlp_ru)
+
     chars = set(text)
-    if any(c in chars for c in "ыъэёЫЪЭЁ"): return nlp_ru
-    if any(c in chars for c in "іїєґІЇЄҐ"): return nlp_uk
-    words = set(text.lower().split())
-    ru_score = len(words & {"и", "в", "во", "из", "как", "что", "это", "был", "были", "сейчас", "или", "но", "возле"})
-    uk_score = len(words & {"та", "і", "й", "у", "до", "з", "із", "зі", "як", "що", "це", "був", "були", "зараз", "чи"})
-    return nlp_ru if ru_score > uk_score else nlp_uk
+    if any(c in chars for c in "ыъэёЫЪЭЁ"):
+        return (nlp_ru,)
+    if any(c in chars for c in "іїєґІЇЄҐ"):
+        return (nlp_uk,)
+
+    w_lower = set(text.lower().split())
+    ru_score = len(w_lower & {"и", "в", "во", "из", "как", "что", "это", "был", "были", "сейчас", "или", "но", "возле"})
+    uk_score = len(w_lower & {"та", "і", "й", "у", "до", "з", "із", "зі", "як", "що", "це", "був", "були", "зараз", "чи"})
+    return (nlp_ru,) if ru_score > uk_score else (nlp_uk,)
 
 
 def extract_candidates(text: str) -> dict[str, str]:
@@ -96,18 +109,22 @@ def extract_candidates(text: str) -> dict[str, str]:
         toks = [span_or_tokens] if hasattr(span_or_tokens, "lemma_") else list(span_or_tokens)
         candidates.setdefault(" ".join(t.text for t in toks), _lemma(toks))
 
-    # Check across both models so Russian city names in Ukrainian mode (and vice versa) aren't missed
-    for nlp in (nlp_uk, nlp_ru):
+    # Fast routing: use only 1 model on long texts instead of running both models 4 times
+    models = get_models(text)
+    for nlp in models:
         doc = nlp(text)
-        cap_doc = nlp(text.title())
 
-        # 1) Direct NER & Title-cased NER (for lowercase place names)
+        # 1) Direct NER
         for ent in doc.ents:
             if ent.label_ in LOCATION_LABELS:
                 add(ent)
-        for ent in cap_doc.ents:
-            if ent.label_ in LOCATION_LABELS:
-                candidates.setdefault(text[ent.start_char:ent.end_char], _lemma(ent))
+
+        # Only run Title-cased NER on short texts or if nothing was found (saves CPU)
+        if len(words) <= 10 or not candidates:
+            cap_doc = nlp(text.title())
+            for ent in cap_doc.ents:
+                if ent.label_ in LOCATION_LABELS:
+                    candidates.setdefault(text[ent.start_char:ent.end_char], _lemma(ent))
 
         # 2) Consecutive PROPNs outside NER
         ner_indices = {i for ent in doc.ents for i in range(ent.start, ent.end)}
